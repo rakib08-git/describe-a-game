@@ -3,98 +3,335 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Describe a Game — get a playable game</title>
+<title>Describe a Game — design it, play it, share it</title>
 <script defer src="https://cdn.jsdelivr.net/npm/@pollinations/ui@0.1.0-alpha.20/dist/connect.js"></script>
 <style>
   :root { color-scheme: light dark; }
-  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; max-width: 880px; margin-inline: auto; }
-  h1 { font-size: 1.4rem; margin: 8px 0; }
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; max-width: 920px; margin-inline: auto; }
+  h1 { font-size: 1.5rem; margin: 8px 0; }
+  h2 { font-size: 1.1rem; margin: 20px 0 8px; }
   textarea { width: 100%; min-height: 72px; font-size: 1rem; padding: 10px; box-sizing: border-box; }
-  button { font-size: 1rem; padding: 10px 18px; margin: 8px 8px 8px 0; cursor: pointer; }
+  button { font-size: 1rem; padding: 10px 16px; margin: 8px 8px 8px 0; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
   iframe { width: 100%; height: 480px; border: 1px solid #888; border-radius: 8px; background: #fff; }
   .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   #status { min-height: 1.2em; }
+  .card { border: 1px solid #888; border-radius: 8px; padding: 12px 16px; margin: 12px 0; }
+  .card h3 { margin: 4px 0 8px; }
+  .card p { margin: 4px 0; }
+  .steps { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+  .step { border: 1px solid #888; border-radius: 999px; padding: 4px 12px; font-size: .9rem; opacity: .55; }
+  .step.active { opacity: 1; font-weight: 600; }
+  .step.done { opacity: 1; }
+  #gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; }
+  .gcard { border: 1px solid #888; border-radius: 8px; overflow: hidden; cursor: pointer; text-align: left; padding: 0; background: none; }
+  .gcard img { width: 100%; height: 100px; object-fit: cover; display: block; }
+  .gcard .gtitle { padding: 8px; font-size: .95rem; }
+  .gcard .gdate { padding: 0 8px 8px; font-size: .8rem; opacity: .7; }
+  .muted { opacity: .75; font-size: .9rem; }
 </style>
 </head>
 <body>
 <h1>Describe a Game</h1>
-<p>Describe the game you dream of. A Pollinations text model writes it, and you play it right here. Sign in with Pollinations so generation uses your own balance.</p>
+<p>Describe the game you dream of. First a Pollinations model designs it — title, goal, controls, levels — then a second model builds the playable game from that design. Play it here, share it with one link, and keep it in your gallery. Sign in with Pollinations so generation uses your own balance.</p>
 <polli-connect></polli-connect>
 <textarea id="brief" placeholder="e.g. A cat catching falling fish with arrow keys, score and timer"></textarea>
+<div class="steps">
+  <span class="step" id="step-design">1. Design</span>
+  <span class="step" id="step-build">2. Build</span>
+  <span class="step" id="step-play">3. Play &amp; share</span>
+</div>
 <div class="row">
-  <button id="make">Make my game</button>
+  <button id="make">Design my game</button>
+  <button id="build" disabled>Build the game</button>
+  <button id="restart" disabled>Restart</button>
+  <button id="fullscreen" disabled>Fullscreen</button>
+  <button id="share" disabled>Copy share link</button>
   <button id="download" disabled>Download HTML</button>
-  <button id="copy" disabled>Copy HTML</button>
 </div>
 <p id="status" role="status"></p>
+<section id="design-card" class="card" hidden>
+  <h3 id="d-title"></h3>
+  <p><strong>Goal:</strong> <span id="d-goal"></span></p>
+  <p><strong>Controls:</strong> <span id="d-controls"></span></p>
+  <p><strong>Levels:</strong> <span id="d-levels"></span></p>
+  <p><strong>Win / lose:</strong> <span id="d-winlose"></span></p>
+  <p class="muted">Happy with the design? Press “Build the game”. Or change your description and design again.</p>
+</section>
 <iframe id="stage" sandbox="allow-scripts" title="Your game"></iframe>
+<h2>Your gallery</h2>
+<p class="muted" id="gallery-empty">Games you build are saved here on this device. Tap one to play it again.</p>
+<div id="gallery"></div>
 <script>
 const briefEl = document.getElementById('brief');
 const statusEl = document.getElementById('status');
 const stage = document.getElementById('stage');
+const makeBtn = document.getElementById('make');
+const buildBtn = document.getElementById('build');
+const restartBtn = document.getElementById('restart');
+const fullscreenBtn = document.getElementById('fullscreen');
+const shareBtn = document.getElementById('share');
 const downloadBtn = document.getElementById('download');
-const copyBtn = document.getElementById('copy');
+const designCard = document.getElementById('design-card');
+const galleryEl = document.getElementById('gallery');
+const galleryEmpty = document.getElementById('gallery-empty');
+const stepEls = {
+  design: document.getElementById('step-design'),
+  build: document.getElementById('step-build'),
+  play: document.getElementById('step-play')
+};
+const MODEL = 'openai/gpt-5-nano';
+const STORE_KEY = 'describe-a-game-gallery-v1';
+let design = null;
 let gameHtml = '';
+let gameTitle = '';
 
 function getKey() {
   const el = document.querySelector('polli-connect');
   return el && el.apiKey ? el.apiKey : null;
 }
 
+function setStep(name) {
+  for (const [k, el] of Object.entries(stepEls)) {
+    el.classList.toggle('active', k === name);
+    el.classList.toggle('done', (k === 'design' && (name === 'build' || name === 'play')) || (k === 'build' && name === 'play'));
+  }
+}
+
+async function chat(key, prompt, maxTokens) {
+  const res = await fetch('https://gen.pollinations.ai/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
+    body: JSON.stringify({ model: MODEL, max_tokens: maxTokens, messages: [{ role: 'user', content: prompt }] })
+  });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const data = await res.json();
+  return data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content : '';
+}
+
+function parseDesign(text) {
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start < 0 || end <= start) throw new Error('Design was not valid JSON');
+  const d = JSON.parse(text.slice(start, end + 1));
+  for (const f of ['title', 'goal', 'controls', 'levels', 'winLose']) {
+    if (!d[f]) throw new Error('Design is missing ' + f);
+  }
+  return d;
+}
+
 function stripFences(text) {
-  let t = text.trim();
+  let t = (text || '').trim();
   t = t.replace(/^```(?:html)?\s*/i, '').replace(/```\s*$/, '');
   const start = t.search(/<!doctype html|<html/i);
   if (start > 0) t = t.slice(start);
   return t.trim();
 }
 
-async function makeGame() {
+async function makeDesign() {
   const brief = briefEl.value.trim();
   if (!brief) { statusEl.textContent = 'Describe your game first.'; return; }
   const key = getKey();
   if (!key) { statusEl.textContent = 'Sign in with Pollinations above first.'; return; }
-  statusEl.textContent = 'Writing your game…';
-  downloadBtn.disabled = true; copyBtn.disabled = true;
-  const prompt = 'Write ONE self-contained HTML file for a playable browser game. ' +
-    'Inline CSS and JavaScript only, no external assets, no network calls. ' +
-    'Include clear controls, a score or win/lose state, and a restart button. ' +
-    'Make it work with keyboard and touch. Reply with only the HTML code, no explanation. ' +
+  setStep('design');
+  statusEl.textContent = 'Designing your game…';
+  makeBtn.disabled = true; buildBtn.disabled = true;
+  const prompt = 'Design a small playable browser game from this idea. Reply with ONLY a JSON object, no markdown, with exactly these string fields: ' +
+    '"title" (short game title), "goal" (what the player tries to do), "controls" (keyboard and touch controls), ' +
+    '"levels" (how difficulty grows across at least 3 levels), "winLose" (win and lose conditions), "look" (colors and style in a few words). ' +
     'Game idea: ' + brief;
   try {
-    const res = await fetch('https://gen.pollinations.ai/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
-      body: JSON.stringify({ model: 'openai/gpt-5-nano', max_tokens: 4000,
-        messages: [{ role: 'user', content: prompt }] })
-    });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const data = await res.json();
-    const text = data.choices && data.choices[0] && data.choices[0].message
-      ? data.choices[0].message.content : '';
-    gameHtml = stripFences(text || '');
-    if (!/<html/i.test(gameHtml)) throw new Error('Model did not return HTML');
-    stage.srcdoc = gameHtml;
-    downloadBtn.disabled = false; copyBtn.disabled = false;
-    statusEl.textContent = 'Your game is ready. Play it above, or download it to share.';
+    design = parseDesign(await chat(key, prompt, 600));
+    document.getElementById('d-title').textContent = design.title;
+    document.getElementById('d-goal').textContent = design.goal;
+    document.getElementById('d-controls').textContent = design.controls;
+    document.getElementById('d-levels').textContent = design.levels;
+    document.getElementById('d-winlose').textContent = design.winLose;
+    designCard.hidden = false;
+    buildBtn.disabled = false;
+    setStep('build');
+    statusEl.textContent = 'Design ready. Build the game when you are happy with it.';
   } catch (err) {
-    statusEl.textContent = 'Generation failed: ' + err.message + '. Try a shorter description.';
+    statusEl.textContent = 'Design failed: ' + err.message + '. Try again.';
+  } finally {
+    makeBtn.disabled = false;
   }
 }
 
-document.getElementById('make').addEventListener('click', makeGame);
+async function buildGame() {
+  if (!design) { statusEl.textContent = 'Design your game first.'; return; }
+  const key = getKey();
+  if (!key) { statusEl.textContent = 'Sign in with Pollinations above first.'; return; }
+  setStep('build');
+  statusEl.textContent = 'Building your game from the design…';
+  buildBtn.disabled = true;
+  const prompt = 'Write ONE self-contained HTML file for a playable browser game that follows this design exactly. ' +
+    'Inline CSS and JavaScript only, no external assets, no network calls. Show the title, goal and controls on screen. ' +
+    'Implement the levels and the win/lose conditions, a score, and a restart button. Make it work with keyboard and touch. ' +
+    'Reply with only the HTML code, no explanation. Design JSON: ' + JSON.stringify(design);
+  try {
+    gameHtml = stripFences(await chat(key, prompt, 4000));
+    if (!/<html/i.test(gameHtml)) throw new Error('Model did not return HTML');
+    gameTitle = design.title;
+    playGame(gameHtml, gameTitle);
+    saveToGallery({ title: gameTitle, brief: briefEl.value.trim(), design, html: gameHtml });
+    setStep('play');
+    statusEl.textContent = 'Your game is ready. Play it here, share the link, or find it in your gallery.';
+  } catch (err) {
+    statusEl.textContent = 'Build failed: ' + err.message + '. Try building again.';
+  } finally {
+    buildBtn.disabled = false;
+  }
+}
+
+function playGame(html, title) {
+  gameHtml = html;
+  gameTitle = title || gameTitle;
+  stage.srcdoc = html;
+  restartBtn.disabled = false;
+  fullscreenBtn.disabled = false;
+  shareBtn.disabled = false;
+  downloadBtn.disabled = false;
+}
+
+function makeThumb(title) {
+  const c = document.createElement('canvas');
+  c.width = 360; c.height = 200;
+  const x = c.getContext('2d');
+  const hues = [210, 150, 280, 20, 340, 90];
+  let h = 0;
+  for (const ch of title) h = (h * 31 + ch.charCodeAt(0)) % 997;
+  const hue = hues[h % hues.length];
+  const g = x.createLinearGradient(0, 0, 360, 200);
+  g.addColorStop(0, 'hsl(' + hue + ',70%,45%)');
+  g.addColorStop(1, 'hsl(' + ((hue + 60) % 360) + ',70%,30%)');
+  x.fillStyle = g; x.fillRect(0, 0, 360, 200);
+  x.fillStyle = 'rgba(255,255,255,.9)';
+  x.font = 'bold 26px system-ui, sans-serif';
+  x.textAlign = 'center';
+  const words = title.split(' ');
+  let line = '', lines = [];
+  for (const w of words) {
+    if ((line + ' ' + w).trim().length > 18) { lines.push(line.trim()); line = w; } else line += ' ' + w;
+  }
+  if (line.trim()) lines.push(line.trim());
+  lines.slice(0, 3).forEach((l, i) => x.fillText(l, 180, 92 + i * 32));
+  x.font = '40px system-ui, sans-serif';
+  x.fillText('🎮', 180, 52);
+  return c.toDataURL('image/png');
+}
+
+function loadGallery() {
+  try { return JSON.parse(localStorage.getItem(STORE_KEY) || '[]'); } catch { return []; }
+}
+
+function saveToGallery(entry) {
+  const items = loadGallery();
+  items.unshift({ id: Date.now(), ts: new Date().toISOString(), thumb: makeThumb(entry.title), ...entry });
+  try { localStorage.setItem(STORE_KEY, JSON.stringify(items.slice(0, 24))); } catch { /* storage full: keep playing */ }
+  renderGallery();
+}
+
+function renderGallery() {
+  const items = loadGallery();
+  galleryEl.innerHTML = '';
+  galleryEmpty.hidden = items.length > 0;
+  for (const it of items) {
+    const b = document.createElement('button');
+    b.className = 'gcard';
+    const img = document.createElement('img');
+    img.src = it.thumb; img.alt = it.title;
+    const t = document.createElement('div');
+    t.className = 'gtitle'; t.textContent = it.title;
+    const d = document.createElement('div');
+    d.className = 'gdate'; d.textContent = new Date(it.ts).toLocaleDateString();
+    b.append(img, t, d);
+    b.addEventListener('click', () => {
+      design = it.design || null;
+      briefEl.value = it.brief || '';
+      playGame(it.html, it.title);
+      setStep('play');
+      statusEl.textContent = 'Playing “' + it.title + '” from your gallery.';
+      stage.scrollIntoView({ behavior: 'smooth' });
+    });
+    galleryEl.appendChild(b);
+  }
+}
+
+function b64urlEncode(bytes) {
+  let s = '';
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function b64urlDecode(str) {
+  const s = atob(str.replace(/-/g, '+').replace(/_/g, '/'));
+  const bytes = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i);
+  return bytes;
+}
+
+async function encodeShare(html, title) {
+  const payload = JSON.stringify({ t: title, h: html });
+  const raw = new TextEncoder().encode(payload);
+  if (window.CompressionStream) {
+    const stream = new Blob([raw]).stream().pipeThrough(new CompressionStream('gzip'));
+    const buf = new Uint8Array(await new Response(stream).arrayBuffer());
+    return 'g1.' + b64urlEncode(buf);
+  }
+  return 'g0.' + b64urlEncode(raw);
+}
+
+async function decodeShare(code) {
+  const [kind, data] = [code.slice(0, 2), code.slice(3)];
+  const bytes = b64urlDecode(data);
+  if (kind === 'g1' && window.DecompressionStream) {
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return JSON.parse(await new Response(stream).text());
+  }
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+async function loadFromHash() {
+  const m = location.hash.match(/#g=([A-Za-z0-9._-]+)/);
+  if (!m) return;
+  try {
+    const shared = await decodeShare(m[1]);
+    if (shared && /<html/i.test(shared.h || '')) {
+      playGame(shared.h, shared.t || 'Shared game');
+      setStep('play');
+      statusEl.textContent = 'Playing the shared game “' + (shared.t || 'Shared game') + '”. Describe your own above to make a new one.';
+    }
+  } catch { statusEl.textContent = 'That share link could not be read.'; }
+}
+
+makeBtn.addEventListener('click', makeDesign);
+buildBtn.addEventListener('click', buildGame);
+restartBtn.addEventListener('click', () => { if (gameHtml) stage.srcdoc = gameHtml; });
+fullscreenBtn.addEventListener('click', () => { if (stage.requestFullscreen) stage.requestFullscreen(); });
+shareBtn.addEventListener('click', async () => {
+  if (!gameHtml) return;
+  const code = await encodeShare(gameHtml, gameTitle);
+  const url = location.origin + location.pathname + '#g=' + code;
+  history.replaceState(null, '', url);
+  try {
+    await navigator.clipboard.writeText(url);
+    statusEl.textContent = 'Share link copied. Anyone opening it plays this game.';
+  } catch {
+    statusEl.textContent = 'Share link is in the address bar. Copy it to share.';
+  }
+});
 downloadBtn.addEventListener('click', () => {
   const blob = new Blob([gameHtml], { type: 'text/html' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = 'my-game.html';
+  a.download = (gameTitle || 'my-game').toLowerCase().replace(/[^a-z0-9]+/g, '-') + '.html';
   a.click();
   URL.revokeObjectURL(a.href);
 });
-copyBtn.addEventListener('click', async () => {
-  await navigator.clipboard.writeText(gameHtml);
-  statusEl.textContent = 'HTML copied. Paste it into a .html file to share.';
-});
+
+renderGallery();
+loadFromHash();
 </script>
 </body>
 </html>
